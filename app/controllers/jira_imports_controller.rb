@@ -1,5 +1,14 @@
+require 'net/http'
+require 'json'
+require 'uri'
+
 class JiraImportsController < ApplicationController
   accept_api_auth :new, :create
+
+  MAX_URLS = 20
+  JIRA_KEY = %r{(?:/browse/|/issues/|\A)([A-Z][A-Z0-9_]*-\d+)(?:[/?#]|\z)}
+
+  class ImportError < StandardError; end
 
   before_action :find_project
   before_action :authorize_import
@@ -10,41 +19,28 @@ class JiraImportsController < ApplicationController
   end
 
   # POST /projects/:project_id/issues/import_jira
+  # Réponse JSON pour l'interface et pour l'API : { success: [...], errors: [...] }
   def create
-    Rails.logger.info "Jira import started by #{User.current.login}"
-    # Support for multiple URLs (textarea named :jira_urls) or single :jira_url
-    raw = (params[:jira_urls].presence || params[:jira_url].to_s).to_s
-    urls = raw.split(/\r?\n/).map(&:strip).reject(&:blank?)
+    urls = import_urls
+    settings = Setting.plugin_redmine_jira_importer
+
+    return render_json_error('Aucune URL ou clé Jira fournie.') if urls.empty?
+    return render_json_error("Maximum #{MAX_URLS} tickets par import.") if urls.size > MAX_URLS
+    return render_json_error('Configuration Jira incomplète (URL, utilisateur ou jeton).') if jira_config_missing?(settings)
 
     success = []
     errors = []
-
     urls.each do |url|
-      begin
-        Rails.logger.info "Importing Jira URL: #{url}"
-        issue = import_jira_issue(url)
-        success << { url: url, issue_id: issue.id, issue_subject: issue.subject }
-        Rails.logger.info "Successfully imported Jira URL: #{url} as Redmine issue ##{issue.id}"
-      rescue => e
-        errors << { url: url, error: e.message }
-        Rails.logger.error "Failed to import Jira URL: #{url}. Error: #{e.message}"
-      end
+      issue = import_jira_issue(url, settings)
+      success << { url: url, issue_id: issue.id, issue_subject: issue.subject }
+    rescue ImportError => e
+      errors << { url: url, error: e.message }
+    rescue StandardError => e
+      Rails.logger.error "Jira import failed for #{url}: #{e.class}: #{e.message}"
+      errors << { url: url, error: 'Erreur inattendue, voir les journaux Redmine.' }
     end
 
-    # If this is an XHR (remote) request, return JSON expected by the frontend
-    if request.xhr?
-      render json: { success: success, errors: errors }
-      return
-    end
-
-    # Non-AJAX fallback behaviour
-    if errors.any?
-      flash[:error] = "#{errors.size} error(s) during import"
-      redirect_to "/projects/#{@project.identifier}/issues/import_jira"
-    else
-      flash[:notice] = "#{success.size} ticket(s) imported (simulation)"
-      redirect_to project_issues_path(@project)
-    end
+    render json: { success: success, errors: errors }
   end
 
   private
@@ -56,182 +52,166 @@ class JiraImportsController < ApplicationController
   end
 
   def authorize_import
-    render_403 unless User.current.allowed_to?(:import_from_jira, @project, :global => true)
+    render_403 unless User.current.allowed_to?(:import_from_jira, @project, global: true)
   end
 
-  def import_jira_issue(url)
-    Rails.logger.info "Starting import_jira_issue for URL: #{url}"
-    # Extract Jira key from URL
-    jira_key = extract_jira_key(url)
-    raise "Invalid Jira URL" unless jira_key
-    Rails.logger.info "Extracted Jira key: #{jira_key}"
+  def render_json_error(message)
+    render json: { error: message }, status: :unprocessable_entity
+  end
 
-    # Fetch data from Jira
-    Rails.logger.info "Fetching Jira data for key: #{jira_key}"
-    jira_data = fetch_jira_issue(jira_key)
-    Rails.logger.info "Successfully fetched Jira data for key: #{jira_key}}"
+  def import_urls
+    raw = params[:jira_urls].presence || params[:jira_url]
+    Array(raw).flat_map { |value| value.to_s.split(/\r?\n/) }.map(&:strip).reject(&:blank?)
+  end
 
-    settings = Setting.plugin_redmine_jira_importer
-    customFieldKey = settings['custom_field_key']
+  def jira_config_missing?(settings)
+    settings['jira_url'].blank? || settings['jira_username'].blank? || settings['jira_api_token'].blank?
+  end
 
-    if customFieldKey
-      # try to find by existing issue with ExtNumero = jira_key
-      existing_issues = Issue.joins(:custom_values)
-                            .where(custom_values: { custom_field_id: CustomField.find_by_name('ExtNumero').id, value: jira_key }, project_id: @project.id)
-      if existing_issues.any?
-        Rails.logger.error "Found existing Redmine issue(s) for Jira key: #{jira_key}, raise error"
-        raise "Found existing Redmine issue(s) for Jira key: #{jira_key}"
-      end
-    end
+  def jira_key_from(value)
+    value.to_s[JIRA_KEY, 1]
+  end
 
-    # Create Redmine issue
-    Rails.logger.info "Creating Redmine issue for Jira key: #{jira_key}"
+  def import_jira_issue(url, settings)
+    key = jira_key_from(url)
+    raise ImportError, "URL ou clé Jira invalide : #{url}" unless key
+
+    numero_name = settings['custom_field_key'].presence || 'ExtNumero'
+    url_name = settings['custom_field_url'].presence || 'ExtURL'
+    numero_field = custom_field(numero_name)
+    raise ImportError, "Champ personnalisé « #{numero_name} » introuvable." unless numero_field
+
+    existing_id = existing_issue_id(numero_field, key)
+    raise ImportError, "Déjà importé : ticket ##{existing_id} (#{key})." if existing_id
+
+    jira = fetch_jira_issue(key, settings)
+    fields = jira['fields'] || {}
+
+    tracker = @project.trackers.first
+    raise ImportError, 'Aucun tracker disponible dans ce projet.' unless tracker
+
     issue = Issue.new(
       project: @project,
-      tracker_id: @project.trackers.first.id,
-      subject: jira_key + ":" + jira_data['fields']['summary'],
-      description: convert_description(jira_data),
+      tracker: tracker,
+      subject: "#{jira['key'] || key}:#{fields['summary']}",
+      description: convert_description(jira, key),
       author: User.current,
-      assigned_to: map_user(jira_data['fields']['assignee']),
-      status: map_status(jira_data['fields']['status']),
-      priority: map_priority(jira_data['fields']['priority'])
+      assigned_to: map_user(fields['assignee'], settings),
+      status: map_status(fields['status'], settings, tracker),
+      priority: map_priority(fields['priority']),
+      due_date: parse_date(fields['duedate'])
     )
 
-    # Add custom fields if needed
-    if jira_data['fields']['duedate']
-      issue.due_date = Date.parse(jira_data['fields']['duedate'])
+    values = { numero_field.id => key }
+    url_field = custom_field(url_name)
+    values[url_field.id] = jira_browse_url(url, key, settings) if url_field
+    issue.custom_field_values = values
+
+    unless issue.available_custom_fields.include?(numero_field)
+      raise ImportError, "« #{numero_name} » n'est pas activé pour ce tracker dans ce projet."
     end
 
-      # SET CUSTOM FIELDS BEFORE SAVING
-    if customFieldKey
-      if numero_field = CustomField.find_by_name('ExtNumero')
-        issue.custom_field_values = { numero_field.id => jira_key }
-      end
-    end
-  
-    customFieldUrl = settings['custom_field_url']
-    if customFieldUrl
-      jira_url = settings['jira_url']
-      my_url = url == jira_key ? jira_url + '/browse/' + jira_key : url
-      
-      if url_field = CustomField.find_by_name('ExtURL')
-        issue.custom_field_values = { url_field.id => my_url }
-      end
-    end
-    
-    issue.save!
-
-    # Import comments as journal notes
-    if jira_data['fields']['comment'] && jira_data['fields']['comment']['comments']
-      jira_data['fields']['comment']['comments'].each do |comment_data|
-        journal = issue.journals.new(
-          user: map_user(comment_data['author']),
-          notes: comment_data['body'] + ' original author:' + comment_data['author']['displayName'],
-          created_on: Time.parse(comment_data['created'])
-        )
-        journal.save!
-      end
-    end
-
-    Rails.logger.info "Successfully saved Redmine issue ##{issue.id} for Jira key: #{jira_key}"
+    save_issue!(issue)
+    add_comments(issue, fields['comment'], settings)
     issue
   end
 
-  def extract_jira_key(url)
-    # Support different Jira URL formats
-    # Ex: https://jira.example.com/browse/PROJ-123
-    match = url.match(/\/browse\/([A-Z]+-\d+)/)
-    match ? match[1] : url
+  def save_issue!(issue)
+    issue.save!
+  rescue ActiveRecord::RecordInvalid
+    raise ImportError, issue.errors.full_messages.to_sentence
   end
 
-  def fetch_jira_issue(jira_key)
-    settings = Setting.plugin_redmine_jira_importer
-    jira_url = settings['jira_url']
-    username = settings['jira_username']
-    api_token = settings['jira_api_token']
+  def custom_field(name)
+    IssueCustomField.find_by(name: name)
+  end
 
-    raise "Missing Jira configuration" if jira_url.blank? || username.blank? || api_token.blank?
+  def existing_issue_id(field, key)
+    Issue.joins(:custom_values)
+         .where(project_id: @project.id, custom_values: { custom_field_id: field.id, value: key })
+         .pick(:id)
+  end
 
-    require 'net/http'
-    require 'json'
-    require 'uri'
+  def jira_browse_url(url, key, settings)
+    return url if url.match?(%r{\Ahttps?://}i)
 
-    # Request only the needed fields to reduce payload
-    fields = '-attachment'
-    uri = URI("#{jira_url}/rest/api/2/issue/#{jira_key}")
-    uri.query = URI.encode_www_form(fields: fields)
+    "#{settings['jira_url'].to_s.chomp('/')}/browse/#{key}"
+  end
+
+  def fetch_jira_issue(key, settings)
+    uri = URI("#{settings['jira_url'].to_s.chomp('/')}/rest/api/2/issue/#{key}")
+    uri.query = URI.encode_www_form(fields: '-attachment')
 
     request = Net::HTTP::Get.new(uri)
-    request.basic_auth(username, api_token)
-    request['Content-Type'] = 'application/json'
+    request.basic_auth(settings['jira_username'], settings['jira_api_token'])
+    request['Accept'] = 'application/json'
 
-    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == 'https') do |http|
+    response = Net::HTTP.start(uri.hostname, uri.port,
+                               use_ssl: uri.scheme == 'https',
+                               open_timeout: 10, read_timeout: 30) do |http|
       http.request(request)
     end
 
-    raise "Jira error: #{response.code} - #{response.body}" unless response.code == '200'
-
-    JSON.parse(response.body)
+    case response.code
+    when '200' then JSON.parse(response.body)
+    when '404' then raise ImportError, "Ticket Jira introuvable : #{key}."
+    when '401', '403' then raise ImportError, "Accès Jira refusé (HTTP #{response.code}) : vérifier le compte et le jeton."
+    else raise ImportError, "Jira a répondu HTTP #{response.code}."
+    end
+  rescue JSON::ParserError, SocketError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError => e
+    raise ImportError, "Jira injoignable (#{e.class.name.demodulize})."
   end
 
-  def convert_description(jira_data)
-    description = jira_data['fields']['description'] || ''
-    
-    # Add Jira metadata
-    metadata = "\n\n---\n*Imported from Jira*\n"
-    metadata += "* Jira Key: #{jira_data['key']}\n"
-    metadata += "* Reporter: #{jira_data['fields']['reporter']['displayName']}\n" if jira_data['fields']['reporter']
-    metadata += "* Created: #{jira_data['fields']['created']}\n"
-    
-    description + metadata
+  def add_comments(issue, comment_block, settings)
+    Array(comment_block && comment_block['comments']).each do |comment|
+      author = comment['author'] || {}
+      journal = issue.journals.new(
+        user: map_user(author, settings),
+        notes: "#{comment['body']} original author:#{author['displayName']}",
+        created_on: parse_time(comment['created'])
+      )
+      journal.save!
+    end
   end
 
-  def map_user(jira_user)
+  def convert_description(jira, key)
+    fields = jira['fields'] || {}
+    lines = ['', '---', '*Imported from Jira*', "* Jira Key: #{jira['key'] || key}"]
+    lines << "* Reporter: #{fields['reporter']['displayName']}" if fields['reporter']
+    lines << "* Created: #{fields['created']}"
+    "#{fields['description']}\n#{lines.join("\n")}"
+  end
+
+  def map_user(jira_user, settings)
     return User.current unless jira_user
 
-    settings = Setting.plugin_redmine_jira_importer
-    user_mapping = settings['user_mapping'] || {}
-    
-    jira_email = jira_user['emailAddress']
-    redmine_user_id = user_mapping[jira_email]
+    email = jira_user['emailAddress']
+    mapped_id = (settings['user_mapping'] || {})[email]
+    mapped = mapped_id && User.find_by(id: mapped_id)
+    return mapped if mapped
 
-    Rails.logger.info "map_user ==> #{jira_email} or #{User.current} or #{redmine_user_id}"
-
-    if redmine_user_id
-      User.find_by(id: redmine_user_id)
-    else
-      # Try to find by email using EmailAddress model
-      email_address = EmailAddress.find_by(address: jira_email)
-      Rails.logger.info "map_user ==> #{email_address}"
-      if email_address and email_address&.user.status == User::STATUS_ACTIVE
-        email_address&.user
-      else
-        User.current
-      end
-    end
+    user = EmailAddress.find_by(address: email)&.user
+    user&.status == User::STATUS_ACTIVE ? user : User.current
   end
 
-  def map_status(jira_status)
-    return IssueStatus.find_by(id: 1) unless jira_status
-
-    settings = Setting.plugin_redmine_jira_importer
-    status_mapping = settings['status_mapping'] || {}
-    
-    jira_status_name = jira_status['name']
-    redmine_status_id = status_mapping[jira_status_name]
-
-    if redmine_status_id
-      IssueStatus.find_by(id: redmine_status_id) || IssueStatus.find_by(id: 1)
-    else
-      IssueStatus.find_by(id: 1)
-    end
+  def map_status(jira_status, settings, tracker)
+    mapped_id = jira_status && (settings['status_mapping'] || {})[jira_status['name']]
+    (mapped_id && IssueStatus.find_by(id: mapped_id)) || tracker.default_status
   end
 
   def map_priority(jira_priority)
-    return IssuePriority.default unless jira_priority
+    (jira_priority && IssuePriority.find_by(name: jira_priority['name'])) || IssuePriority.default
+  end
 
-    # Simple mapping by name
-    priority_name = jira_priority['name']
-    IssuePriority.find_by(name: priority_name) || IssuePriority.default
+  def parse_date(value)
+    Date.parse(value) if value.present?
+  rescue ArgumentError, TypeError
+    nil
+  end
+
+  def parse_time(value)
+    Time.parse(value) if value.present?
+  rescue ArgumentError, TypeError
+    nil
   end
 end

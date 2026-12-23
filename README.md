@@ -45,11 +45,24 @@ A Redmine plugin to import issues from Jira.
 
 ## Features
 
-*   Import Jira issues into Redmine.
+*   Import Jira issues into Redmine (URLs or keys, up to 20 per request).
 *   Map Jira users to Redmine users.
 *   Map Jira statuses to Redmine statuses.
-*   Fetches issue details like summary, description, assignee, and priority.
-*   Adds a link back to the original Jira issue in the description.
+*   Fetches issue details like summary, description, assignee, priority, due date and comments.
+*   Stores the Jira key and URL in two issue custom fields (`ExtNumero`, `ExtURL` by default, configurable in the settings). Both fields must be enabled for the tracker and project.
+*   Refuses to import a key already present in the project.
+
+## API
+
+`POST /projects/:project_id/issues/import_jira.json` with an API key (or the `jira_urls` form field, one URL or key per line).
+
+Response, HTTP 200:
+
+    { "success": [{ "url": "...", "issue_id": 123, "issue_subject": "..." }],
+      "errors":  [{ "url": "...", "error": "..." }] }
+
+Global errors (no URL, too many URLs, incomplete Jira configuration) return HTTP 422 with `{ "error": "..." }`.
+The user needs the `import_from_jira` permission and the `jira_importer` module enabled on the project.
 
 ## License
 

@@ -6,7 +6,7 @@ Redmine::Plugin.register :redmine_jira_importer do
   requires_redmine :version_or_higher => '6.1.0'
 
   description 'Importe des tickets depuis Jira via leurs URLs'
-  version '1.0.0'
+  version '1.1.0'
   url 'https://github.com/fredericramanda/redmine_jira_importer'
   author_url 'https://github.com/fredericramanda'
 

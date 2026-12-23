@@ -55,6 +55,10 @@ jQuery(document).ready(function($){
   }
 });
 
+function escHtml(value) {
+  return $('<div/>').text(value == null ? '' : String(value)).html();
+}
+
 function setupFormHandlers($modal) {
   var $form = $modal.find('#jira-import-form');
   if (!$form.length) return;
@@ -86,7 +90,7 @@ function setupFormHandlers($modal) {
           data.success.forEach(function(item) {
             const currentPath = window.location.pathname;
             const url = currentPath.replace(/\/projects\/[^/]+\/issues.*$/, '/issues/');
-            successHtml += '<li><a href="' + url + item.issue_id + '">' + item.issue_subject + '</a> (from ' + item.url + ')</li>';
+            successHtml += '<li><a href="' + url + encodeURIComponent(item.issue_id) + '">' + escHtml(item.issue_subject) + '</a> (from ' + escHtml(item.url) + ')</li>';
           });
           successHtml += '</ul>';
         }
@@ -95,7 +99,7 @@ function setupFormHandlers($modal) {
         if (data.errors && data.errors.length > 0) {
           errorHtml += '<h4>❌ Failed Imports</h4><ul>';
           data.errors.forEach(function(item) {
-            errorHtml += '<li>' + item.url + ' - <strong>Error:</strong> ' + item.error + '</li>';
+            errorHtml += '<li>' + escHtml(item.url) + ' - <strong>Error:</strong> ' + escHtml(item.error) + '</li>';
           });
           errorHtml += '</ul>';
         }
@@ -110,7 +114,7 @@ function setupFormHandlers($modal) {
             errorMsg = response.error || errorMsg;
           } catch (e) { /* Ignore parsing error */ }
         }
-        $results.html('<div class="flash error"><h4>Request Failed</h4><p>' + errorMsg + '</p></div>').show();
+        $results.html('<div class="flash error"><h4>Request Failed</h4><p>' + escHtml(errorMsg) + '</p></div>').show();
       },
       complete: function() {
         // Hide progress and re-enable submit button
